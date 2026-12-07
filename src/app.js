@@ -116,6 +116,8 @@ const S = {
 
   cmds: [],
   loopId: null, loopIdx: 0,
+  /* 「全部发送」逐条发送的进行状态：再点一次按钮可中止 */
+  sendAllBusy: false, sendAllAbort: false, sendAllTimer: null, sendAllWake: null,
 
   toolAlgo: 'crc16modbus',
   logSize: 12.5
@@ -841,6 +843,7 @@ function renderCmds() {
     const idx = document.createElement('span');
     idx.className = 'idx';
     idx.textContent = String(i + 1);
+    idx.title = t('cmd.dragTip');
 
     const inp = document.createElement('input');
     inp.className = 'cmd-input';
@@ -879,22 +882,63 @@ function sendCmd(c, silent) {
   if (!u8.length) { if (!silent) toast(t('toast.emptyCmd'), 'warn'); return false; }
   return sendBytes(u8, silent);
 }
+/* 全部发送：按「间隔」逐条发，不再用写死的 60ms。
+   发送途中再点一次按钮就是中止（间隔设得大时总要有个退路）。 */
 async function sendAllCmds() {
+  if (S.sendAllBusy) {
+    /* 中止要立即生效：间隔设到 10 秒时，不能指望用户干等一个周期 */
+    S.sendAllAbort = true;
+    if (S.sendAllTimer) { clearTimeout(S.sendAllTimer); S.sendAllTimer = null; }
+    const wake = S.sendAllWake;
+    S.sendAllWake = null;
+    if (wake) wake();
+    return;
+  }
   if (!S.isOpen) { toast(t('toast.notOpen'), 'warn'); return; }
   if (!S.cmds.length) { toast(t('toast.noCmd'), 'warn'); return; }
+
+  const gap = Math.max(1, Number($('cmdLoopMs').value) || 1000);
+  S.sendAllBusy = true;
+  S.sendAllAbort = false;
+  $('btnSendAllText').textContent = t('cmd.stopSend');
+
   let done = 0;
-  for (let i = 0; i < S.cmds.length; i++) {
-    if (!S.isOpen) break;
-    const row = $('cmdList').children[i];
-    if (row && row.classList) row.classList.add('sending');
-    const ok = sendCmd(S.cmds[i], true);
-    if (row && row.classList) row.classList.remove('sending');
-    if (!ok) break;
-    done++;
-    await new Promise(function (r) { setTimeout(r, 60); });
+  try {
+    for (let i = 0; i < S.cmds.length; i++) {
+      if (!S.isOpen || S.sendAllAbort) break;
+      const row = $('cmdList').children[i];
+      if (row && row.classList) row.classList.add('sending');
+      const ok = sendCmd(S.cmds[i], true);
+      if (row && row.classList) row.classList.remove('sending');
+      if (!ok) break;
+      done++;
+      /* 最后一条发完不再空等一个间隔 */
+      if (i < S.cmds.length - 1) {
+        await new Promise(function (r) {
+          S.sendAllWake = r;
+          S.sendAllTimer = setTimeout(function () {
+            S.sendAllTimer = null;
+            S.sendAllWake = null;
+            r();
+          }, gap);
+        });
+      }
+    }
+  } finally {
+    S.sendAllBusy = false;
+    S.sendAllTimer = null;
+    S.sendAllWake = null;
+    $('btnSendAllText').textContent = t('cmd.sendAll');
   }
-  if (done < S.cmds.length) toast(t('toast.sendInterrupted', { a: done, b: S.cmds.length }), 'err');
-  else toast(t('toast.sentAll', { n: done }), 'ok');
+
+  if (S.sendAllAbort) {
+    S.sendAllAbort = false;
+    toast(t('toast.sendStopped', { n: done }), 'warn');
+  } else if (done < S.cmds.length) {
+    toast(t('toast.sendInterrupted', { a: done, b: S.cmds.length }), 'err');
+  } else {
+    toast(t('toast.sentAll', { n: done }), 'ok');
+  }
 }
 function startLoopSend() {
   if (!S.cmds.length) { toast(t('toast.noLoopCmd'), 'warn'); $('chkCmdLoop').checked = false; return; }
@@ -910,7 +954,7 @@ function startLoopSend() {
     if (c) sendCmd(c, true);
   }, ms);
   $('chkCmdLoop').checked = true;
-  $('cmdLoopMs').disabled = true;
+  /* 不再禁用间隔框：循环跑着也能改，change 会按新值重启 */
 }
 function stopLoopSend() {
   if (S.loopId) { clearInterval(S.loopId); S.loopId = null; }
@@ -1070,6 +1114,7 @@ function refreshAfterLangChange() {
   renderCmds();
   setConnectedUI(S.isOpen);
   $('btnPauseText').textContent = S.paused ? t('rx.resume') : t('rx.pause');
+  $('btnSendAllText').textContent = S.sendAllBusy ? t('cmd.stopSend') : t('cmd.sendAll');
   $('btnBg').title = t('tip.bg') + ' · ' + t('bg.' + ($('app').dataset.bg || 'soft'));
   updateStats();
   updateSendInfo();
@@ -1300,6 +1345,127 @@ function bindAll() {
     e.target.value = '';
     if (f) sendFile(f);
   });
+
+  /* ---------- 多条字符串：拖动调整顺序（pointer 实现） ----------
+     不用 HTML5 拖放：Tauri 在 Windows 上默认开启 dragDropEnabled，WebView2 的
+     OLE 拖放会把它接管——dragstart 能在页面里触发（行会变淡），但 dragover/drop
+     到不了 JS，表现就是「拖动有动画、松手没反应」。pointer 事件全在 JS 层，不受影响。 */
+  (function initCmdDrag() {
+    const list = $('cmdList');
+    let drag = null;
+    let justDragged = false;
+
+    list.addEventListener('pointerdown', function (e) {
+      if (e.button !== 0) return;
+      const row = e.target.closest && e.target.closest('.cmd');
+      if (!row) return;
+      /* 输入框和按钮上按下不进入拖拽，否则想选文字会被整行拖走 */
+      if (e.target.closest('input, button')) return;
+      /* 按下就吃掉默认行为：否则拖动会顺带拖出一片蓝色文本选区 */
+      e.preventDefault();
+      drag = {
+        row: row, id: Number(row.dataset.id), startY: e.clientY,
+        active: false, pointerId: e.pointerId, target: null
+      };
+    });
+
+    list.addEventListener('pointermove', function (e) {
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      if (!drag.active) {
+        /* 4px 抖动阈值：纯粹点一下不会误入拖拽 */
+        if (Math.abs(e.clientY - drag.startY) < 4) return;
+        drag.active = true;
+        drag.row.classList.add('dragging');
+        list.classList.add('sorting');
+        try { drag.row.setPointerCapture(e.pointerId); } catch (_) { }
+      }
+      e.preventDefault();
+      markTarget(e.clientY);
+      autoScroll(e.clientY);
+    });
+
+    list.addEventListener('pointerup', function (e) {
+      if (!drag || e.pointerId !== drag.pointerId) return;
+      finish(true);
+    });
+    list.addEventListener('pointercancel', function () { finish(false); });
+
+    /* 鼠标拖到窗口外再松手时，list 收不到 pointerup，这里兜底收尾，
+       否则那一行会一直半透明卡住 */
+    window.addEventListener('pointerup', function () { if (drag) finish(false); });
+
+    function markTarget(y) {
+      const rows = Array.prototype.filter.call(list.querySelectorAll('.cmd'), function (r) {
+        return r !== drag.row;
+      });
+      /* pos = 插到 rows[pos] 之后；-1 表示插到最前面 */
+      let pos = -1;
+      for (let i = 0; i < rows.length; i++) {
+        const b = rows[i].getBoundingClientRect();
+        if (y < b.top + b.height / 2) { pos = i - 1; break; }
+        pos = i;
+      }
+      list.querySelectorAll('.cmd').forEach(function (r) {
+        r.classList.remove('drag-under', 'drag-under-head');
+      });
+      if (!rows.length) { drag.target = null; return; }
+      if (pos < 0) {
+        /* 插到最前：线在第一行上方（唯一不在「某行下方」的情况） */
+        drag.target = { row: rows[0], after: false };
+        rows[0].classList.add('drag-under-head');
+      } else {
+        /* 线永远画在该行下边缘，拖到第 N 行前面时它就落在第 N-1 行下方 */
+        drag.target = { row: rows[pos], after: true };
+        rows[pos].classList.add('drag-under');
+      }
+    }
+
+    /* 拖到列表上下边缘时自动滚动，否则拖不到可视区外的那几条 */
+    function autoScroll(y) {
+      const box = list.getBoundingClientRect();
+      const edge = 24;
+      if (y < box.top + edge) list.scrollTop -= 12;
+      else if (y > box.bottom - edge) list.scrollTop += 12;
+    }
+
+    function finish(commit) {
+      const d = drag;
+      drag = null;
+      if (!d) return;
+      d.row.classList.remove('dragging');
+      list.classList.remove('sorting');
+      list.querySelectorAll('.cmd').forEach(function (r) {
+        r.classList.remove('drag-under', 'drag-under-head');
+      });
+      try { d.row.releasePointerCapture(d.pointerId); } catch (_) { }
+      if (!d.active) return;          /* 没真的拖动，当成普通点击 */
+      justDragged = true;
+      setTimeout(function () { justDragged = false; }, 200);
+      if (commit && d.target) {
+        reorderCmd(d.id, Number(d.target.row.dataset.id), d.target.after);
+      }
+    }
+
+    /* 拖完松手那一下的 click 要压掉，避免正好落在「发送 / ×」上误触 */
+    list.addEventListener('click', function (e) {
+      if (justDragged) { e.preventDefault(); e.stopPropagation(); }
+    }, true);
+
+    function reorderCmd(fromId, toId, after) {
+      if (fromId === toId) return;
+      const from = S.cmds.findIndex(function (c) { return c.id === fromId; });
+      if (from < 0) return;
+      const moved = S.cmds.splice(from, 1)[0];
+      let to = S.cmds.findIndex(function (c) { return c.id === toId; });
+      if (to < 0) { S.cmds.splice(from, 0, moved); return; }
+      if (after) to += 1;
+      S.cmds.splice(to, 0, moved);
+      saveCmds();
+      renderCmds();
+      /* 顺序变了，循环轮转点回到第一条，否则会按旧下标接着发 */
+      S.loopIdx = 0;
+    }
+  })();
 
   /* ---------- 多条字符串发送（内联编辑） ---------- */
   $('btnAddCmd').addEventListener('click', function () {

@@ -393,6 +393,26 @@ textarea.field { resize: none; line-height: 1.6; padding: 8px 10px; font-family:
 .cmd-del:hover { color: #fff; background: var(--err); }
 .cmd.sending .cmd-input { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(0, 122, 255, .13); }
 
+/* ---- 拖动排序：序号当抓手，整行跟着动 ---- */
+.cmd { position: relative; }
+.cmd .idx { cursor: grab; user-select: none; }
+.cmd.dragging { opacity: .5; }
+/* 拖动中：整块光标变抓手，输入框不再吃指针事件，避免误选中文字 */
+.cmd-list.sorting { cursor: grabbing; user-select: none; }
+.cmd-list.sorting .cmd { cursor: grabbing; }
+.cmd-list.sorting .cmd-input { pointer-events: none; }
+/* 插入线统一画在「某一行的下边缘」：拖到第 N 行前面时，线落在第 N-1 行下方，
+   这样无论向上还是向下拖，看到的都是「插在某条线下面」，不会出现半空里的一条线 */
+.cmd.drag-under::after,
+.cmd.drag-under-head::before {
+  content: ''; position: absolute; left: 0; right: 4px; height: 3px;
+  background: var(--accent); border-radius: 2px; pointer-events: none;
+  box-shadow: 0 1px 4px rgba(74, 123, 200, .5);
+}
+.cmd.drag-under::after { bottom: -1px; }
+.cmd.drag-under-head::before { top: -1px; }
+.cmd.drag-under .idx, .cmd.drag-under-head .idx { color: var(--accent); }
+
 /* ----------------------------- 发送区 ---------------------------------- */
 #sendArea { flex: none; height: var(--send-h); min-height: 100px; margin: 0 10px; }
 .resize-bar { height: 6px; cursor: ns-resize; display: grid; place-items: center; flex: none; }
